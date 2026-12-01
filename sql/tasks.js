@@ -1,7 +1,7 @@
 // SQL-тренажёр: учебная база «сеть магазинов» и задачи с эталонными решениями.
 // База каждый раз создаётся заново и одинаковой: случайные данные с фиксированным зерном.
 
-export const SEED = `
+const BASE = `
 SELECT setseed(0.42);
 
 CREATE TABLE stores (
@@ -114,6 +114,44 @@ INSERT INTO stock
 SELECT s, p, CASE WHEN random() < 0.12 THEN 0 ELSE floor(random() * 31)::int END
 FROM generate_series(1, 8) s CROSS JOIN generate_series(1, 25) p;
 `;
+
+// История остатков интервалами, как в задачах на собеседованиях: значение amount действует
+// с datebegin (включительно) до dateend (НЕ включительно); dateend IS NULL — действует до сих пор.
+// Данные генерируются детерминированно, чтобы у всех были одинаковые ответы.
+function stockHistory() {
+  let seed = 20251001;
+  const rnd = n => { seed = (seed * 1103515245 + 12345) % 2147483648; return Math.floor(seed / 2147483648 * n); };
+  const day = d => new Date(Date.UTC(2025, 8, 1) + d * 86400000).toISOString().slice(0, 10);   // 0 = 2025-09-01
+  const rows = [];
+  for (let store = 1; store <= 3; store++) {
+    for (let product = 1; product <= 6; product++) {
+      let d = rnd(20);
+      while (d < 76) {                                  // примерно до середины ноября
+        const len = 1 + rnd(12);
+        const amount = rnd(100) < 15 ? 0 : 1 + rnd(15);
+        let end = d + len;
+        const open = end >= 76 && rnd(100) < 40;        // последний интервал иногда открыт
+        rows.push(`(${store}, ${product}, '${day(d)}', ${open ? "NULL" : `'${day(end)}'`}, ${amount})`);
+        d = end + (rnd(100) < 10 ? 1 + rnd(4) : 0);     // иногда дыра в данных
+      }
+    }
+  }
+  // две ошибки данных: интервалы, пересекающиеся с соседними
+  rows.push("(2, 3, '2025-10-10', '2025-10-14', 7)", "(3, 5, '2025-10-20', '2025-10-23', 2)");
+  return `
+CREATE TABLE stock_history (
+  store_id   int NOT NULL REFERENCES stores,
+  product_id int NOT NULL REFERENCES products,
+  datebegin  date NOT NULL,
+  dateend    date,            -- НЕ включительно; NULL = действует до сих пор
+  amount     int NOT NULL
+);
+INSERT INTO stock_history VALUES
+${rows.join(",\n")};
+`;
+}
+
+export const SEED = BASE + stockHistory();
 
 // level: 1 — база, 2 — средний, 3 — сложный. ordered: важен ли порядок строк.
 // check: для задач на изменение данных — запрос, которым проверяется результат.
@@ -279,6 +317,38 @@ export const TASKS = [
     text: "Найдите пары магазинов для перемещения товара: в магазине-получателе остаток товара меньше 3, а в магазине-доноре того же товара больше 25. Выведите product_id, магазин-донор, магазин-получатель.",
     hint: "Таблица stock соединяется сама с собой по product_id с разными store_id.",
     solution: "SELECT a.product_id, a.store_id AS donor, b.store_id AS receiver FROM stock a JOIN stock b ON a.product_id = b.product_id AND a.store_id <> b.store_id WHERE a.qty > 25 AND b.qty < 3;" },
+
+  // ---------- Интервалы (задачи с собеседований: история остатков и цен)
+  { id: "i1", topic: "Интервалы", level: 2,
+    title: "Остаток на дату",
+    text: "Таблица stock_history хранит остаток интервалами: amount действует с datebegin (включительно) до dateend (НЕ включительно), dateend IS NULL — до сих пор. Выведите store_id, product_id и остаток на 15 октября 2025 года.",
+    hint: "Дата попадает в интервал, если datebegin <= дата AND (dateend > дата OR dateend IS NULL). Строго «больше» — потому что конец не включительно.",
+    solution: "SELECT store_id, product_id, amount FROM stock_history WHERE datebegin <= DATE '2025-10-15' AND (dateend > DATE '2025-10-15' OR dateend IS NULL);" },
+  { id: "i2", topic: "Интервалы", level: 3,
+    title: "Средний остаток за октябрь",
+    text: "Средний дневной остаток каждого товара в каждом магазине за октябрь 2025: store_id, product_id, среднее с двумя знаками. Дни без записи считать нулём (делить на 31). Учитывайте только пары, у которых есть хоть один интервал в октябре. Это ровно задача с собеседования.",
+    hint: "Обрежьте интервал по месяцу: дней = LEAST(COALESCE(dateend, '2025-11-01'), '2025-11-01') - GREATEST(datebegin, '2025-10-01'). Среднее = SUM(amount * дней) / 31. Простой AVG(amount) — неверно: интервалы разной длины.",
+    solution: "SELECT store_id, product_id, round(sum(amount * (LEAST(COALESCE(dateend, DATE '2025-11-01'), DATE '2025-11-01') - GREATEST(datebegin, DATE '2025-10-01')))::numeric / 31, 2) FROM stock_history WHERE datebegin < DATE '2025-11-01' AND (dateend > DATE '2025-10-01' OR dateend IS NULL) GROUP BY store_id, product_id;" },
+  { id: "i3", topic: "Интервалы", level: 3,
+    title: "Среднее только по известным дням",
+    text: "То же среднее за октябрь 2025, но делить не на 31, а на число дней, за которые есть данные (так считают, например, среднюю цену). store_id, product_id, среднее с двумя знаками.",
+    hint: "Числитель тот же, знаменатель — SUM(дней пересечения).",
+    solution: "SELECT store_id, product_id, round(sum(amount * d)::numeric / sum(d), 2) FROM (SELECT store_id, product_id, amount, LEAST(COALESCE(dateend, DATE '2025-11-01'), DATE '2025-11-01') - GREATEST(datebegin, DATE '2025-10-01') AS d FROM stock_history WHERE datebegin < DATE '2025-11-01' AND (dateend > DATE '2025-10-01' OR dateend IS NULL)) t GROUP BY store_id, product_id;" },
+  { id: "i4", topic: "Интервалы", level: 3,
+    title: "Через календарь",
+    text: "Решите задачу «средний остаток за октябрь (делить на 31)» другим способом: разверните октябрь в 31 день через generate_series и найдите значение на каждый день. Ответ должен совпасть с задачей «Средний остаток за октябрь».",
+    hint: "WITH days AS (SELECT d::date FROM generate_series('2025-10-01'::date, '2025-10-31', '1 day') d) ... JOIN stock_history ON d >= datebegin AND (d < dateend OR dateend IS NULL), затем SUM(amount) / 31.",
+    solution: "WITH days AS (SELECT d::date AS d FROM generate_series(DATE '2025-10-01', DATE '2025-10-31', interval '1 day') d) SELECT h.store_id, h.product_id, round(sum(h.amount)::numeric / 31, 2) FROM days JOIN stock_history h ON days.d >= h.datebegin AND (days.d < h.dateend OR h.dateend IS NULL) GROUP BY h.store_id, h.product_id;" },
+  { id: "i5", topic: "Интервалы", level: 3,
+    title: "Дни дефицита",
+    text: "Сколько дней октября 2025 у каждой пары магазин–товар остаток был нулевым? Нулём считаются и дни с amount = 0, и дни без записи. store_id, product_id, число дней — для всех 18 пар (3 магазина × 6 товаров).",
+    hint: "Все пары × 31 день через CROSS JOIN, LEFT JOIN к stock_history по попаданию дня в интервал, считаем дни, где COALESCE(amount, 0) = 0.",
+    solution: "WITH days AS (SELECT d::date AS d FROM generate_series(DATE '2025-10-01', DATE '2025-10-31', interval '1 day') d), pairs AS (SELECT DISTINCT store_id, product_id FROM stock_history) SELECT p.store_id, p.product_id, count(*) FILTER (WHERE COALESCE(h.amount, 0) = 0) FROM pairs p CROSS JOIN days LEFT JOIN stock_history h ON h.store_id = p.store_id AND h.product_id = p.product_id AND days.d >= h.datebegin AND (days.d < h.dateend OR h.dateend IS NULL) GROUP BY p.store_id, p.product_id;" },
+  { id: "i6", topic: "Интервалы", level: 3,
+    title: "Пересекающиеся интервалы",
+    text: "Найдите ошибки данных: пары записей одного товара в одном магазине, интервалы которых пересекаются. Выведите store_id, product_id и datebegin обеих записей (каждую пару один раз: у первой datebegin меньше, при равенстве — меньший amount).",
+    hint: "Self-join: a.datebegin < COALESCE(b.dateend, 'infinity') AND b.datebegin < COALESCE(a.dateend, 'infinity'), и условие, чтобы пара не повторялась.",
+    solution: "SELECT a.store_id, a.product_id, a.datebegin, b.datebegin FROM stock_history a JOIN stock_history b ON a.store_id = b.store_id AND a.product_id = b.product_id AND (a.datebegin, a.amount) < (b.datebegin, b.amount) AND a.datebegin < COALESCE(b.dateend, DATE '9999-12-31') AND b.datebegin < COALESCE(a.dateend, DATE '9999-12-31');" },
 
   // ---------- Изменение данных (проверяется итог, все изменения откатываются)
   { id: "d1", topic: "Изменение данных", level: 1,
